@@ -15,16 +15,24 @@ function getEditor() {
     || document.querySelector('div[data-placeholder]');
 }
 
+// Returns true if the editor holds text afterwards
 function injectText(text) {
   const editor = getEditor();
-  if (!editor) return;
+  if (!editor) return false;
   editor.focus();
   const inserted = document.execCommand('insertText', false, text);
   if (!inserted || !editor.textContent || editor.textContent.length < 10) {
-    const lines = text.split('\n');
-    editor.innerHTML = lines.map(l => `<p>${l || '<br>'}</p>`).join('');
+    // Build nodes with textContent: transcript text must never be parsed as HTML
+    const paragraphs = text.split('\n').map(line => {
+      const p = document.createElement('p');
+      if (line) p.textContent = line;
+      else p.appendChild(document.createElement('br'));
+      return p;
+    });
+    editor.replaceChildren(...paragraphs);
     editor.dispatchEvent(new Event('input', { bubbles: true }));
   }
+  return !!editor.textContent?.trim();
 }
 
 function sendViaEnter() {
@@ -214,12 +222,15 @@ function openEditModal(index, followups) {
   const existing = document.querySelector('.ytc-edit-overlay');
   if (existing) existing.remove();
 
+  // Only the first few follow-ups have a built-in default
+  const def = DEFAULT_FOLLOWUPS[index] || '';
+
   const overlay = document.createElement('div');
   overlay.className = 'ytc-edit-overlay';
   overlay.innerHTML = `
     <div class="ytc-edit-modal">
       <h3>Edit Follow-up Prompt #${index + 1}</h3>
-      <textarea placeholder="${escapeHtml(DEFAULT_FOLLOWUPS[index])}">${followups[index] !== DEFAULT_FOLLOWUPS[index] ? escapeHtml(followups[index]) : ''}</textarea>
+      <textarea></textarea>
       <div class="ytc-edit-actions">
         <button class="ytc-modal-reset">Reset Default</button>
         <button class="ytc-modal-cancel">Cancel</button>
@@ -234,16 +245,23 @@ function openEditModal(index, followups) {
 
   overlay.querySelector('.ytc-modal-cancel').addEventListener('click', () => overlay.remove());
 
-  overlay.querySelector('.ytc-modal-reset').addEventListener('click', () => {
-    followups[index] = DEFAULT_FOLLOWUPS[index];
+  const textarea = overlay.querySelector('textarea');
+  textarea.placeholder = def || 'Enter follow-up prompt...';
+  textarea.value = followups[index] !== def ? followups[index] : '';
+
+  const resetBtn = overlay.querySelector('.ytc-modal-reset');
+  if (!def) resetBtn.style.display = 'none';
+
+  resetBtn.addEventListener('click', () => {
+    followups[index] = def;
     chrome.storage.local.set({ [STORAGE_KEY]: followups });
     overlay.remove();
     refreshWidget(followups);
   });
 
   overlay.querySelector('.ytc-modal-save').addEventListener('click', () => {
-    const val = overlay.querySelector('textarea').value.trim();
-    followups[index] = val || DEFAULT_FOLLOWUPS[index];
+    const val = textarea.value.trim();
+    followups[index] = val || def || followups[index];
     chrome.storage.local.set({ [STORAGE_KEY]: followups });
     overlay.remove();
     refreshWidget(followups);
@@ -261,11 +279,12 @@ function refreshWidget(followups) {
 // ─── Init ───
 
 (async function() {
+  // The background worker knows whether this tab was opened by a transcription
+  const tab = await new Promise(r => chrome.runtime.sendMessage({ action: 'getTabState' }, r));
+
   // Handle pending prompt injection
-  const data = await chrome.storage.local.get('ytcPrompt');
-  if (data.ytcPrompt) {
-    const prompt = data.ytcPrompt;
-    await chrome.storage.local.remove('ytcPrompt');
+  if (tab?.prompt) {
+    const prompt = tab.prompt;
 
     const maxWait = 15000;
     const interval = 300;
@@ -279,23 +298,25 @@ function refreshWidget(followups) {
       const editor = getEditor();
       if (editor) {
         clearInterval(tryInject);
-        injectText(prompt);
+        // Discard the prompt only once it is in the editor; otherwise a reload retries
+        if (!injectText(prompt)) {
+          console.warn('[YTC] Could not paste the prompt. Reload the tab to retry.');
+          return;
+        }
+        chrome.runtime.sendMessage({ action: 'promptDelivered' });
         if (autoSend) setTimeout(sendViaEnter, 1000);
         return;
       }
       if (elapsed >= maxWait) {
         clearInterval(tryInject);
-        console.warn('[YTC] Could not find Claude editor after', maxWait, 'ms');
+        console.warn('[YTC] Could not find Claude editor after', maxWait, 'ms. Reload the tab to retry.');
       }
     }, interval);
   }
 
   // Only show follow-up widget if enabled + on the tab opened by transcription
-  const [resp, settings] = await Promise.all([
-    new Promise(r => chrome.runtime.sendMessage({ action: 'isYtcTab' }, r)),
-    chrome.storage.local.get(['ytcFollowupsEnabled', STORAGE_KEY])
-  ]);
-  if (resp?.isYtcTab && settings.ytcFollowupsEnabled !== false) {
+  const settings = await chrome.storage.local.get(['ytcFollowupsEnabled', STORAGE_KEY]);
+  if (tab?.isYtcTab && settings.ytcFollowupsEnabled !== false) {
     const followups = settings[STORAGE_KEY] || [...DEFAULT_FOLLOWUPS];
     setTimeout(() => createWidget(followups), 2000);
   }

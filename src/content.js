@@ -275,15 +275,17 @@ function createWidget() {
 
 // ─── Thumbnails ───
 
+function getThumbnailVideoId(thumb) {
+  const link = thumb.querySelector('a#thumbnail, a.yt-simple-endpoint');
+  const href = link?.getAttribute('href') || '';
+  const match = href.match(/\/watch\?v=([^&]+)/) || href.match(/\/shorts\/([^?&]+)/);
+  return match ? match[1] : null;
+}
+
 function addThumbnailButtons() {
   document.querySelectorAll('ytd-thumbnail:not([data-ytc])').forEach(thumb => {
     thumb.setAttribute('data-ytc', '1');
-    const link = thumb.querySelector('a#thumbnail, a.yt-simple-endpoint');
-    if (!link) return;
-    const href = link.getAttribute('href');
-    if (!href) return;
-    const match = href.match(/\/watch\?v=([^&]+)/) || href.match(/\/shorts\/([^?&]+)/);
-    if (!match) return;
+    if (!getThumbnailVideoId(thumb)) return;
 
     const btn = document.createElement('div');
     btn.className = 'ytc-thumb-btn';
@@ -291,7 +293,10 @@ function addThumbnailButtons() {
     btn.title = 'Transcribe with Claude';
     btn.addEventListener('click', (e) => {
       e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
-      transcribeAndSend(match[1]);
+      // Read the link now: YouTube can reuse a thumbnail element for another video
+      const videoId = getThumbnailVideoId(thumb);
+      if (videoId) transcribeAndSend(videoId);
+      else showToast('No video found on this thumbnail', 'error');
     }, true);
     thumb.appendChild(btn);
   });

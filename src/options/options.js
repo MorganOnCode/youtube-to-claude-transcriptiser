@@ -18,8 +18,7 @@ const SETTING_DEFAULTS = {
   ytcWidgetVisible: true,
   ytcWidgetPosition: 'below-title',
   ytcDefaultLang: 'auto',
-  ytcIncludeTimestamps: false,
-  ytcShortcut: 'Alt+T'
+  ytcIncludeTimestamps: false
 };
 
 // ─── Toast ───
@@ -204,9 +203,6 @@ chrome.storage.local.get(Object.keys(SETTING_DEFAULTS), (data) => {
 
   // Language select
   document.getElementById('default-lang').value = s.ytcDefaultLang;
-
-  // Shortcut
-  document.getElementById('shortcut-input').value = s.ytcShortcut;
 });
 
 // Toggle bindings
@@ -237,33 +233,16 @@ document.getElementById('default-lang').addEventListener('change', function() {
   showToast();
 });
 
-// Shortcut input
-const shortcutInput = document.getElementById('shortcut-input');
-shortcutInput.addEventListener('keydown', function(e) {
-  e.preventDefault();
-  const parts = [];
-  if (e.ctrlKey) parts.push('Ctrl');
-  if (e.altKey) parts.push('Alt');
-  if (e.shiftKey) parts.push('Shift');
-  if (e.metaKey) parts.push('Meta');
-  const key = e.key;
-  if (!['Control', 'Alt', 'Shift', 'Meta'].includes(key)) {
-    parts.push(key.length === 1 ? key.toUpperCase() : key);
-  }
-  if (parts.length > 0 && !['Control', 'Alt', 'Shift', 'Meta'].includes(parts[parts.length - 1])) {
-    const combo = parts.join('+');
-    this.value = combo;
-    chrome.storage.local.set({ ytcShortcut: combo });
-    showToast();
-  }
-});
-shortcutInput.addEventListener('click', function() {
-  this.value = 'Press keys...';
-});
-shortcutInput.addEventListener('blur', function() {
-  if (this.value === 'Press keys...') {
-    chrome.storage.local.get('ytcShortcut', (data) => {
-      this.value = data.ytcShortcut || SETTING_DEFAULTS.ytcShortcut;
-    });
-  }
+// Keyboard shortcut: Chrome owns the binding, so show it and link to its settings
+function showShortcut() {
+  chrome.commands.getAll((commands) => {
+    const command = commands.find(c => c.name === 'transcribe');
+    document.getElementById('shortcut-value').textContent = command?.shortcut || 'Not set';
+  });
+}
+showShortcut();
+window.addEventListener('focus', showShortcut);
+
+document.getElementById('shortcut-change').addEventListener('click', () => {
+  chrome.tabs.create({ url: 'chrome://extensions/shortcuts' });
 });

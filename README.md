@@ -10,7 +10,7 @@ A Chrome extension (Manifest V3) that extracts YouTube video transcripts and sen
 
 - **One-Click Transcription** — Click the widget on any YouTube video page to extract the transcript, open Claude, and auto-paste a tailored summarization prompt.
 - **Thumbnail Quick-Action** — Hover over any video thumbnail on YouTube to reveal a transcribe button — no need to open the video first.
-- **Keyboard Shortcut** — Trigger transcription with `Alt+T` (customizable) while watching a video.
+- **Keyboard Shortcut** — Trigger transcription with `Alt+T` (customizable in Chrome's shortcut settings) while watching a video.
 - **Copy Options** — Copy just the raw transcript or the full prompt + transcript to your clipboard.
 - **Follow-Up Prompts** — After transcription, a floating ⚡ widget appears on Claude with pre-configured follow-up prompts you can send with one click.
 - **Customizable Prompt** — Fully editable main prompt template with `${title}`, `${transcript}`, and `${url}` variables.
@@ -69,7 +69,7 @@ This creates `icon16.png`, `icon48.png`, and `icon128.png` in the `icons/` direc
 ### Keyboard Shortcut
 
 - Press **`Alt+T`** (default) while on a YouTube video page to trigger transcription.
-- Customize the shortcut in the extension's settings page.
+- Customize the shortcut at `chrome://extensions/shortcuts` (the settings page shows the current one and links there).
 
 ### Follow-Up Prompts
 
@@ -104,7 +104,7 @@ Click the extension icon in the toolbar to open the **Options Page**, which has 
 | **Default Language** | Auto-detect | Preferred transcript language. |
 | **Include Timestamps** | ❌ Off | Prepend `[M:SS]` timestamps to each transcript line. |
 | **Auto-send to Claude** | ✅ On | Automatically send the prompt after pasting into Claude. |
-| **Keyboard Shortcut** | `Alt+T` | Custom hotkey to trigger transcription. |
+| **Keyboard Shortcut** | `Alt+T` | Shows the current hotkey; "Change" opens Chrome's shortcut settings. |
 
 ---
 
