@@ -9,7 +9,7 @@ A Chrome extension (Manifest V3) that extracts YouTube video transcripts and sen
 ## ✨ Features
 
 - **One-Click Transcription** — Click the widget on any YouTube video page to extract the transcript, open Claude, and auto-paste a tailored summarization prompt.
-- **Thumbnail Quick-Action** — Hover over any video thumbnail on YouTube to reveal a transcribe button — no need to open the video first.
+- **Thumbnail Quick-Action** — Every video thumbnail on YouTube gets a transcribe button that opens the video and transcribes it.
 - **Keyboard Shortcut** — Trigger transcription with `Alt+T` (customizable in Chrome's shortcut settings) while watching a video.
 - **Copy Options** — Copy just the raw transcript or the full prompt + transcript to your clipboard.
 - **Follow-Up Prompts** — After transcription, a floating ⚡ widget appears on Claude with pre-configured follow-up prompts you can send with one click.
@@ -62,9 +62,8 @@ This creates `icon16.png`, `icon48.png`, and `icon128.png` in the `icons/` direc
 
 ### From Thumbnails
 
-- Hover over any video thumbnail on YouTube (home page, search results, sidebar recommendations).
-- A small **transcribe icon** appears in the bottom-right corner of the thumbnail.
-- Click it to transcribe that video directly — without opening it first.
+- Video thumbnails on YouTube (home page, search results, sidebar recommendations) show a small **transcribe icon** in the top-left corner.
+- Click it to open the video in a new tab, which then transcribes it and sends it to Claude.
 
 ### Keyboard Shortcut
 

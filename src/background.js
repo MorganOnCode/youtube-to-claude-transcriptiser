@@ -3,13 +3,21 @@
 // Each tab opened by a transcription gets its own record in session storage,
 // which (unlike a variable) survives the service worker being shut down.
 const tabKey = (tabId) => `ytcTab:${tabId}`;
+// A video tab opened from a thumbnail, waiting to be transcribed
+const autoKey = (tabId) => `ytcAuto:${tabId}`;
 
 // Resolves once every tab requested so far has its record saved
 let opening = Promise.resolve();
 
-async function openClaude(prompt) {
-  const tab = await chrome.tabs.create({ url: 'https://claude.ai/new' });
-  await chrome.storage.session.set({ [tabKey(tab.id)]: { prompt } });
+async function openTab(url, key, value) {
+  const tab = await chrome.tabs.create({ url });
+  await chrome.storage.session.set({ [key(tab.id)]: value });
+}
+
+function queueTab(url, key, value) {
+  opening = opening
+    .then(() => openTab(url, key, value))
+    .catch((err) => console.error('[YTC] Could not open tab:', err));
 }
 
 // Open options page when extension icon is clicked
@@ -30,9 +38,21 @@ chrome.commands.onCommand.addListener((command) => {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.action === 'openClaude') {
-    opening = opening
-      .then(() => openClaude(msg.prompt))
-      .catch((err) => console.error('[YTC] Could not open Claude:', err));
+    queueTab('https://claude.ai/new', tabKey, { prompt: msg.prompt });
+  }
+  if (msg.action === 'openAndTranscribe') {
+    const url = `https://www.youtube.com/watch?v=${encodeURIComponent(msg.videoId)}`;
+    queueTab(url, autoKey, msg.videoId);
+  }
+  if (msg.action === 'takeAutoTranscribe') {
+    const key = autoKey(sender.tab?.id);
+    opening
+      .then(() => chrome.storage.session.get(key))
+      .then(async (data) => {
+        await chrome.storage.session.remove(key); // one-shot: a reload must not repeat it
+        sendResponse({ videoId: data[key] || null });
+      });
+    return true; // respond asynchronously
   }
   if (msg.action === 'getTabState') {
     const key = tabKey(sender.tab?.id);
@@ -48,5 +68,5 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  chrome.storage.session.remove(tabKey(tabId));
+  chrome.storage.session.remove([tabKey(tabId), autoKey(tabId)]);
 });
