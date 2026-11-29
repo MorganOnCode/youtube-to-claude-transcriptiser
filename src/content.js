@@ -107,7 +107,8 @@ async function transcribeAndSend(videoId = null) {
       throw new Error('Empty transcript returned');
     }
 
-    const title = getVideoTitle();
+    // The on-page title only describes the video in the address bar
+    const title = vid === getVideoId() ? getVideoTitle() : (result.title || vid);
     const url = `https://www.youtube.com/watch?v=${vid}`;
     lastTranscript = transcript;
     lastTitle = title;
@@ -134,10 +135,10 @@ URL: "\${url}"`;
 async function buildPrompt(title, transcript, url) {
   const data = await chrome.storage.local.get('ytcMainPrompt');
   const template = data.ytcMainPrompt || DEFAULT_MAIN_PROMPT;
-  return template
-    .replace(/\$\{title\}/g, title)
-    .replace(/\$\{transcript\}/g, transcript)
-    .replace(/\$\{url\}/g, url);
+  // One pass with a function: `$` sequences stay literal, and placeholders that
+  // appear inside the inserted values are not expanded
+  const values = { title, transcript, url };
+  return template.replace(/\$\{(title|transcript|url)\}/g, (_, key) => values[key]);
 }
 
 // ─── Copy helpers ───
