@@ -15,40 +15,44 @@ window.addEventListener('ytc-request', async (e) => {
   }
 });
 
-function getCaptionTracks() {
+// Returns { tracks, title } for videoId, or null if nothing on the page belongs
+// to that video. The page can hold data for other videos (the one playing, or the
+// one first loaded before in-app navigation), so every source is checked.
+function getVideoData(videoId) {
+  let found = null;
+
+  // Returns true once this player response supplies tracks for videoId
+  const usePlayerResponse = (pr) => {
+    if (pr?.videoDetails?.videoId !== videoId) return false;
+    const tracks = pr.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+    found = { tracks, title: pr.videoDetails.title || '' };
+    return tracks.length > 0;
+  };
+
   // Method 1: movie_player.getPlayerResponse()
   try {
     const player = document.querySelector('#movie_player');
-    if (player?.getPlayerResponse) {
-      const pr = player.getPlayerResponse();
-      const tracks = pr?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
-      if (tracks?.length) return tracks;
-    }
+    if (usePlayerResponse(player?.getPlayerResponse?.())) return found;
   } catch (_) { /* fallthrough */ }
 
   // Method 2: ytInitialPlayerResponse global
   try {
-    const pr = window.ytInitialPlayerResponse;
-    const tracks = pr?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
-    if (tracks?.length) return tracks;
+    if (usePlayerResponse(window.ytInitialPlayerResponse)) return found;
   } catch (_) { /* fallthrough */ }
 
   // Method 3: Parse from inline scripts
-  try {
-    const scripts = document.querySelectorAll('script');
-    for (const script of scripts) {
-      const text = script.textContent || '';
-      if (text.includes('captionTracks')) {
-        const match = text.match(/"captionTracks":\s*(\[.*?\])/);
-        if (match) {
-          const tracks = JSON.parse(match[1]);
-          if (tracks?.length) return tracks;
-        }
-      }
-    }
-  } catch (_) { /* fallthrough */ }
+  const scripts = document.querySelectorAll('script');
+  for (const script of scripts) {
+    try {
+      const match = (script.textContent || '').match(/"captionTracks":\s*(\[.*?\])/);
+      if (!match) continue;
+      const tracks = JSON.parse(match[1]).filter(t =>
+        new URL(t.baseUrl, location.origin).searchParams.get('v') === videoId);
+      if (tracks.length) return { tracks, title: found?.title || '' };
+    } catch (_) { /* try the next script */ }
+  }
 
-  return null;
+  return found;
 }
 
 async function getPotToken(videoId) {
@@ -128,8 +132,13 @@ async function getTranscript(videoId, preferLang = 'auto', includeTimestamps = t
     return { success: false, error: 'No video ID found. Please navigate to a YouTube video.' };
   }
 
-  const tracks = getCaptionTracks();
-  if (!tracks || tracks.length === 0) {
+  const video = getVideoData(videoId);
+  if (!video) {
+    return { success: false, error: 'No caption data for this video on the page. Open the video (or refresh it) and try again.' };
+  }
+
+  const { tracks, title } = video;
+  if (tracks.length === 0) {
     return { success: false, error: 'No captions available for this video. It may not have subtitles, or it may be age-restricted.' };
   }
 
@@ -202,6 +211,7 @@ async function getTranscript(videoId, preferLang = 'auto', includeTimestamps = t
         return {
           success: true,
           transcript,
+          title,
           segmentCount: segments.length,
           language: track.languageCode || track.name?.simpleText || 'unknown'
         };
