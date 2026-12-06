@@ -19,8 +19,8 @@ function requestFromPage(videoId) {
     const requestId = 'ytc-' + (++requestCounter);
     const timeout = setTimeout(() => {
       pendingRequests.delete(requestId);
-      reject(new Error('Page script timeout (15s)'));
-    }, 15000);
+      reject(new Error('Page script timeout (30s)'));
+    }, 30000);
     pendingRequests.set(requestId, { resolve, reject, timeout });
     window.dispatchEvent(new CustomEvent('ytc-request', {
       detail: {
@@ -80,7 +80,7 @@ function showToast(message, type = '') {
 
 // ─── Core Action ───
 
-async function transcribeAndSend(videoId = null) {
+async function transcribeAndSend(videoId = null, { attempts = 1 } = {}) {
   const isWidget = !videoId;
   const vid = videoId || getVideoId();
   if (!vid) {
@@ -94,10 +94,14 @@ async function transcribeAndSend(videoId = null) {
     : (msg, type) => showToast(msg, type);
 
   try {
-    statusFn('Extracting transcript...', 'loading');
-
     // Ask page script to get transcript (it runs in MAIN world with page context)
-    const result = await requestFromPage(vid);
+    let result;
+    for (let attempt = 1; ; attempt++) {
+      statusFn('Extracting transcript...', 'loading');
+      result = await requestFromPage(vid);
+      if (result.success || attempt >= attempts) break;
+      await new Promise(r => setTimeout(r, 2000));
+    }
     if (!result.success) {
       throw new Error(result.error || 'Failed to extract transcript');
     }
@@ -107,7 +111,8 @@ async function transcribeAndSend(videoId = null) {
       throw new Error('Empty transcript returned');
     }
 
-    const title = getVideoTitle();
+    // The on-page title only describes the video in the address bar
+    const title = vid === getVideoId() ? getVideoTitle() : (result.title || vid);
     const url = `https://www.youtube.com/watch?v=${vid}`;
     lastTranscript = transcript;
     lastTitle = title;
@@ -134,10 +139,10 @@ URL: "\${url}"`;
 async function buildPrompt(title, transcript, url) {
   const data = await chrome.storage.local.get('ytcMainPrompt');
   const template = data.ytcMainPrompt || DEFAULT_MAIN_PROMPT;
-  return template
-    .replace(/\$\{title\}/g, title)
-    .replace(/\$\{transcript\}/g, transcript)
-    .replace(/\$\{url\}/g, url);
+  // One pass with a function: `$` sequences stay literal, and placeholders that
+  // appear inside the inserted values are not expanded
+  const values = { title, transcript, url };
+  return template.replace(/\$\{(title|transcript|url)\}/g, (_, key) => values[key]);
 }
 
 // ─── Copy helpers ───
@@ -274,15 +279,23 @@ function createWidget() {
 
 // ─── Thumbnails ───
 
+// YouTube uses both an older and a newer thumbnail element
+const THUMBNAIL_SELECTOR = 'ytd-thumbnail, yt-thumbnail-view-model';
+
+function getThumbnailVideoId(thumb) {
+  // The older element contains its link; the newer one sits inside it
+  const link = thumb.querySelector('a#thumbnail, a.yt-simple-endpoint') || thumb.closest('a');
+  const href = link?.getAttribute('href') || '';
+  const match = href.match(/\/watch\?v=([^&]+)/) || href.match(/\/shorts\/([^?&]+)/);
+  return match ? match[1] : null;
+}
+
 function addThumbnailButtons() {
-  document.querySelectorAll('ytd-thumbnail:not([data-ytc])').forEach(thumb => {
-    thumb.setAttribute('data-ytc', '1');
-    const link = thumb.querySelector('a#thumbnail, a.yt-simple-endpoint');
-    if (!link) return;
-    const href = link.getAttribute('href');
-    if (!href) return;
-    const match = href.match(/\/watch\?v=([^&]+)/) || href.match(/\/shorts\/([^?&]+)/);
-    if (!match) return;
+  document.querySelectorAll(THUMBNAIL_SELECTOR).forEach(thumb => {
+    if (thumb.parentElement?.closest(THUMBNAIL_SELECTOR)) return; // the outer one gets the button
+    if (thumb.querySelector('.ytc-thumb-btn')) return;
+    // The link may not be filled in yet; a later DOM change brings us back here
+    if (!getThumbnailVideoId(thumb)) return;
 
     const btn = document.createElement('div');
     btn.className = 'ytc-thumb-btn';
@@ -290,9 +303,28 @@ function addThumbnailButtons() {
     btn.title = 'Transcribe with Claude';
     btn.addEventListener('click', (e) => {
       e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
-      transcribeAndSend(match[1]);
+      // Read the link now: YouTube can reuse a thumbnail element for another video
+      const videoId = getThumbnailVideoId(thumb);
+      if (!videoId) {
+        showToast('No video found on this thumbnail', 'error');
+      } else if (videoId === getVideoId()) {
+        transcribeAndSend(videoId);
+      } else {
+        // Captions are only available on the video's own page
+        showToast('Opening video to transcribe...', 'loading');
+        chrome.runtime.sendMessage({ action: 'openAndTranscribe', videoId });
+      }
     }, true);
     thumb.appendChild(btn);
+  });
+}
+
+// If a thumbnail click opened this tab, transcribe its video once the page can supply it
+function runPendingTranscribe() {
+  chrome.runtime.sendMessage({ action: 'takeAutoTranscribe' }, (resp) => {
+    if (resp?.videoId && resp.videoId === getVideoId()) {
+      transcribeAndSend(resp.videoId, { attempts: 8 });
+    }
   });
 }
 
@@ -324,4 +356,5 @@ new MutationObserver(() => {
 
 loadSettings().then(() => {
   document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', init) : init();
+  runPendingTranscribe();
 });

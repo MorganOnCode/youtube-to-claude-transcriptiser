@@ -108,8 +108,8 @@
 /* ── Thumbnail overlay button ── */
 .ytc-thumb-btn {
   position: absolute;
-  bottom: 8px;
-  right: 8px;
+  top: 8px;
+  left: 8px;
   width: 32px;
   height: 32px;
   display: flex;
@@ -120,7 +120,9 @@
   border: 1.5px solid rgba(233, 69, 96, 0.6);
   border-radius: 8px;
   cursor: pointer;
-  opacity: 0;
+  /* Always visible: YouTube's hover preview covers the thumbnail, so
+     thumbnail :hover rules stop matching while it plays */
+  opacity: 0.85;
   transition: opacity var(--ytc-transition), transform var(--ytc-transition), background var(--ytc-transition);
   z-index: 500;
 }
@@ -132,14 +134,8 @@
   transition: color var(--ytc-transition);
 }
 
-/* Show on thumbnail hover */
-ytd-thumbnail:hover .ytc-thumb-btn,
-ytd-rich-item-renderer:hover .ytc-thumb-btn,
-ytd-compact-video-renderer:hover .ytc-thumb-btn {
-  opacity: 1;
-}
-
 .ytc-thumb-btn:hover {
+  opacity: 1;
   background: var(--ytc-accent);
   border-color: var(--ytc-accent);
   transform: scale(1.1);
@@ -154,7 +150,8 @@ ytd-compact-video-renderer:hover .ytc-thumb-btn {
 }
 
 /* Ensure thumbnail containers are position:relative for overlay */
-ytd-thumbnail {
+ytd-thumbnail,
+yt-thumbnail-view-model {
   position: relative !important;
 }
 
