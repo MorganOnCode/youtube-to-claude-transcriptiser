@@ -36,6 +36,13 @@ function injectText(text) {
 }
 
 function sendViaEnter() {
+  // Claude's editor can ignore a scripted Enter key, so press its Send button when there is one
+  const send = document.querySelector(
+    'button[aria-label="Send message"], button[aria-label="Send Message"], button[data-testid="send-button"]');
+  if (send && !send.disabled) {
+    send.click();
+    return;
+  }
   const editor = getEditor();
   if (!editor) return;
   editor.focus();

@@ -139,13 +139,16 @@ The extension uses Chrome's [content script worlds](https://developer.chrome.com
 
 ### Transcript Extraction
 
-The extension uses a multi-method fallback strategy for reliability:
+The page script tries these in order and uses the first that returns text:
 
-1. **YouTube Player API** — `document.querySelector('#movie_player').getPlayerResponse()`
-2. **Global Variable** — `window.ytInitialPlayerResponse`
-3. **Script Parsing** — Regex extraction of `captionTracks` from inline `<script>` tags
+1. **Transcript panel request** — `POST /youtubei/v1/get_panel` with `panelId: "PAmodern_transcript_view"`, the request behind YouTube's current "Show transcript" panel (YouTube moved to it in late 2026). One call returns the whole transcript and needs only the video ID.
+2. **The player's own caption request** — turns captions on and reads the `/api/timedtext` response the player receives.
+3. **Caption URL with the player's token** — the track's `baseUrl` plus the token copied from a request the player made.
+4. **Caption URL without a token** — YouTube now answers this with an empty body for most videos.
+5. **Older transcript request** — `POST /youtubei/v1/get_transcript` (returns HTTP 400 since the panel change; kept in case it comes back).
+6. **Reading the open transcript panel off the page.**
 
-Caption XML is fetched with optional PoToken authentication (extracted by toggling the CC button and inspecting `performance.getEntriesByType('resource')`). A JSON3 format fallback is also available.
+When a caption language is set in the options and the video has it, methods 2-4 run first, because they fetch that exact track; the panel request returns the language YouTube picks.
 
 ---
 
