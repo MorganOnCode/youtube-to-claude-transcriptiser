@@ -19,8 +19,8 @@ function requestFromPage(videoId) {
     const requestId = 'ytc-' + (++requestCounter);
     const timeout = setTimeout(() => {
       pendingRequests.delete(requestId);
-      reject(new Error('Page script timeout (15s)'));
-    }, 15000);
+      reject(new Error('Page script timeout (30s)'));
+    }, 30000);
     pendingRequests.set(requestId, { resolve, reject, timeout });
     window.dispatchEvent(new CustomEvent('ytc-request', {
       detail: {

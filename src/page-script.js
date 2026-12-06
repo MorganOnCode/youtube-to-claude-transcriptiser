@@ -1,5 +1,93 @@
 // YouTube → Claude Transcriber — Page Context Script (MAIN world)
-// Extracts caption tracks from YouTube's player and fetches transcript XML
+// Runs at document_start so it can see the caption requests YouTube's own player
+// makes. YouTube only serves captions to requests that carry a token the player
+// generates, so the player's own response is the most reliable source.
+
+const TIMEDTEXT = '/api/timedtext';
+const LOG = '[YTC]';
+
+// ─── Caption capture ───
+
+const capturedBodies = new Map(); // track key → caption response body
+const capturedUrls = new Map();   // video ID → last caption URL the player requested
+
+function trackKey(url) {
+  const p = new URL(url, location.origin).searchParams;
+  return [p.get('v'), p.get('lang') || '', p.get('kind') || '', p.get('tlang') || ''].join('|');
+}
+
+function rememberUrl(url) {
+  try {
+    const u = new URL(url, location.origin);
+    if (!u.pathname.endsWith(TIMEDTEXT)) return;
+    const v = u.searchParams.get('v');
+    if (v) capturedUrls.set(v, u.href);
+  } catch (_) { /* not a URL */ }
+}
+
+function rememberBody(url, body) {
+  try {
+    rememberUrl(url);
+    if (typeof body !== 'string' || !body.trim()) return;
+    capturedBodies.set(trackKey(url), body);
+    // Keep the map small: drop the oldest entries
+    while (capturedBodies.size > 20) capturedBodies.delete(capturedBodies.keys().next().value);
+  } catch (_) { /* ignore */ }
+}
+
+// Every hook is wrapped so a failure here can never break the page
+try {
+  const origFetch = window.fetch;
+  if (typeof origFetch === 'function') {
+    window.fetch = function (input) {
+      const promise = origFetch.apply(this, arguments);
+      try {
+        const url = typeof input === 'string' ? input : (input?.url || String(input));
+        if (url.includes(TIMEDTEXT)) {
+          promise.then(r => (r.ok ? r.clone().text() : ''))
+            .then(body => rememberBody(url, body))
+            .catch(() => {});
+        }
+      } catch (_) { /* ignore */ }
+      return promise;
+    };
+  }
+} catch (_) { /* ignore */ }
+
+try {
+  const origOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (method, url) {
+    try {
+      const requested = String(url);
+      if (requested.includes(TIMEDTEXT)) {
+        this.addEventListener('load', () => {
+          try {
+            if (this.status !== 200) return;
+            const type = this.responseType;
+            let body = '';
+            if (type === '' || type === 'text') body = this.responseText;
+            else if (type === 'json') body = JSON.stringify(this.response);
+            else if (type === 'arraybuffer') body = new TextDecoder().decode(this.response);
+            rememberBody(this.responseURL || requested, body);
+          } catch (_) { /* ignore */ }
+        });
+      }
+    } catch (_) { /* ignore */ }
+    return origOpen.apply(this, arguments);
+  };
+} catch (_) { /* ignore */ }
+
+// Also note caption URLs from resource timing, in case the player kept its own
+// reference to fetch from before this script ran
+try {
+  new PerformanceObserver((list) => {
+    for (const entry of list.getEntries()) {
+      if (entry.name.includes(TIMEDTEXT)) rememberUrl(entry.name);
+    }
+  }).observe({ type: 'resource', buffered: true });
+} catch (_) { /* ignore */ }
+
+// ─── Request handling ───
 
 window.addEventListener('ytc-request', async (e) => {
   const { videoId, requestId, preferLang, includeTimestamps } = e.detail;
@@ -14,6 +102,17 @@ window.addEventListener('ytc-request', async (e) => {
     }));
   }
 });
+
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+async function waitFor(fn, ms, step = 100) {
+  for (let waited = 0; ; waited += step) {
+    const value = fn();
+    if (value) return value;
+    if (waited >= ms) return null;
+    await sleep(step);
+  }
+}
 
 // Returns { tracks, title } for videoId, or null if nothing on the page belongs
 // to that video. The page can hold data for other videos (the one playing, or the
@@ -55,68 +154,62 @@ function getVideoData(videoId) {
   return found;
 }
 
-async function getPotToken(videoId) {
-  try {
-    const cacheKey = `yt-caption-potoken-${videoId}`;
-    const cached = sessionStorage.getItem(cacheKey);
-    if (cached) return cached;
-
-    const ccButton = document.querySelector('.ytp-subtitles-button.ytp-button') ||
-                     document.querySelector('button[data-tooltip-target-id="ytp-captions-button"]');
-    if (!ccButton) return '';
-
-    performance.clearResourceTimings();
-    ccButton.click();
-    ccButton.click();
-
-    let pot = null;
-    for (let i = 0; i <= 500; i += 50) {
-      await new Promise(r => setTimeout(r, 50));
-      const entries = performance.getEntriesByType('resource')
-        .filter(e => e.name.includes('/api/timedtext?'));
-      const entry = entries[entries.length - 1];
-      if (entry) {
-        try {
-          pot = new URL(entry.name).searchParams.get('pot');
-          if (pot) break;
-        } catch (_) { /* ignore malformed URL */ }
-      }
-    }
-
-    if (pot) {
-      sessionStorage.setItem(cacheKey, pot);
-      return pot;
-    }
-    return '';
-  } catch (_) {
-    return '';
-  }
-}
-
-function parseXML(xmlText) {
-  const segments = [];
-  const regex = /<text\s+start="([^"]*)"(?:\s+dur="([^"]*)")?\s*>([\s\S]*?)<\/text>/g;
-  let match;
-  while ((match = regex.exec(xmlText)) !== null) {
-    segments.push({
-      start: parseFloat(match[1] || '0'),
-      duration: parseFloat(match[2] || '0'),
-      text: decodeXMLEntities(match[3] || '')
-    });
-  }
-  return segments;
-}
+// ─── Parsing ───
 
 function decodeXMLEntities(text) {
   return text
-    .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(parseInt(n)))
-    .replace(/\n/g, ' ')
+    .replace(/&apos;/g, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(parseInt(n, 10)))
+    .replace(/&amp;/g, '&')
+    .replace(/\s+/g, ' ')
     .trim();
+}
+
+// Accepts any of YouTube's caption formats and returns [{ start, text }]
+function parseCaptions(body) {
+  const text = (body || '').trim();
+  if (!text) throw new Error('empty response');
+
+  // json3
+  if (text.startsWith('{')) {
+    const events = JSON.parse(text).events || [];
+    return events.filter(e => e.segs).map(e => ({
+      start: (e.tStartMs || 0) / 1000,
+      text: e.segs.map(s => s.utf8 || '').join('').replace(/\s+/g, ' ').trim()
+    }));
+  }
+
+  const segments = [];
+  let match;
+
+  // srv3: <p t="ms" d="ms">text or <s>word</s> pieces</p>
+  const p = /<p\b([^>]*)>([\s\S]*?)<\/p>/g;
+  while ((match = p.exec(text)) !== null) {
+    const t = match[1].match(/\bt="(\d+)"/);
+    segments.push({
+      start: t ? parseInt(t[1], 10) / 1000 : 0,
+      text: decodeXMLEntities(match[2].replace(/<[^>]+>/g, ''))
+    });
+  }
+  if (segments.length) return segments;
+
+  // srv1: <text start="s" dur="s">text</text>
+  const legacy = /<text\b([^>]*)>([\s\S]*?)<\/text>/g;
+  while ((match = legacy.exec(text)) !== null) {
+    const s = match[1].match(/\bstart="([^"]*)"/);
+    segments.push({
+      start: s ? parseFloat(s[1]) || 0 : 0,
+      text: decodeXMLEntities(match[2].replace(/<[^>]+>/g, ''))
+    });
+  }
+  if (segments.length) return segments;
+
+  throw new Error('unrecognised caption format');
 }
 
 function formatTime(seconds) {
@@ -126,6 +219,223 @@ function formatTime(seconds) {
   if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   return `${m}:${String(s).padStart(2, '0')}`;
 }
+
+function parseClock(text) {
+  const parts = (text || '').trim().split(':').map(Number);
+  if (!parts.length || parts.some(Number.isNaN)) return 0;
+  return parts.reduce((total, n) => total * 60 + n, 0);
+}
+
+// ─── Strategies ───
+
+// 1. Ask the player to load the track and read the response it receives
+async function viaPlayer(videoId, track) {
+  const key = trackKey(track.baseUrl);
+  if (capturedBodies.has(key)) return parseCaptions(capturedBodies.get(key));
+
+  const player = document.querySelector('#movie_player');
+  if (!player) throw new Error('no player on the page');
+  if (player.getVideoData?.()?.video_id && player.getVideoData().video_id !== videoId) {
+    throw new Error('player is showing another video');
+  }
+  if (player.classList.contains('ad-showing')) throw new Error('an ad is playing');
+
+  const button = document.querySelector('.ytp-subtitles-button');
+  const isOn = () => button?.getAttribute('aria-pressed') === 'true';
+  const wasOn = isOn();
+  let previous = null;
+  try { previous = player.getOption?.('captions', 'track') || null; } catch (_) { /* ignore */ }
+
+  try {
+    // Player API first: it lets us pick the exact track
+    try {
+      player.loadModule?.('captions');
+      const list = await waitFor(() => {
+        try {
+          const tracks = player.getOption?.('captions', 'tracklist');
+          return tracks?.length ? tracks : null;
+        } catch (_) { return null; }
+      }, 1000);
+      const wanted = list?.find(t => track.vssId && t.vss_id === track.vssId) ||
+                     list?.find(t => t.languageCode === track.languageCode && (t.kind || '') === (track.kind || '')) ||
+                     { languageCode: track.languageCode };
+      player.setOption?.('captions', 'track', wanted);
+    } catch (_) { /* fall back to the button */ }
+
+    if (await waitFor(() => capturedBodies.has(key), 3000)) {
+      return parseCaptions(capturedBodies.get(key));
+    }
+
+    // Captions button: loads whichever track the player prefers
+    if (button && !button.disabled) {
+      if (isOn()) { button.click(); await sleep(150); } // off first, so the next click loads
+      button.click();
+      if (await waitFor(() => capturedBodies.has(key), 3000)) {
+        return parseCaptions(capturedBodies.get(key));
+      }
+    }
+    throw new Error(capturedUrls.has(videoId)
+      ? 'player loaded a different caption track'
+      : 'player made no caption request');
+  } finally {
+    // Leave the viewer's captions the way they were
+    try {
+      if (!wasOn) {
+        player.setOption?.('captions', 'track', {});
+        if (isOn()) button.click();
+      } else if (previous?.languageCode) {
+        player.setOption?.('captions', 'track', previous);
+      }
+    } catch (_) { /* ignore */ }
+  }
+}
+
+async function fetchCaptions(url) {
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return parseCaptions(await resp.text());
+}
+
+// 2. Request the track ourselves, with the token from a request the player made
+async function viaPlayerToken(videoId, track) {
+  const seen = capturedUrls.get(videoId);
+  if (!seen) throw new Error('no caption request seen to copy a token from');
+  const url = new URL(track.baseUrl, location.origin);
+  for (const [name, value] of new URL(seen).searchParams) {
+    if (name !== 'tlang' && !url.searchParams.has(name)) url.searchParams.set(name, value);
+  }
+  url.searchParams.set('fmt', 'json3');
+  return fetchCaptions(url.href);
+}
+
+// 3. Request the track with no token (works when YouTube does not ask for one)
+async function viaDirectUrl(videoId, track) {
+  const url = new URL(track.baseUrl, location.origin);
+  url.searchParams.set('fmt', 'json3');
+  return fetchCaptions(url.href);
+}
+
+function ytConfig(name) {
+  try { return window.ytcfg?.get?.(name) ?? window.ytcfg?.data_?.[name]; } catch (_) { return undefined; }
+}
+
+// The transcript panel's request parameters, if the page data has them for this video
+function findTranscriptParams(videoId) {
+  const flexy = document.querySelector('ytd-watch-flexy');
+  const sources = [flexy?.data, flexy?.polymerController?.data, window.ytInitialData];
+  for (const source of sources) {
+    if (!source) continue;
+    try {
+      const json = JSON.stringify(source);
+      const re = /"getTranscriptEndpoint":\{"params":"([^"]+)"/g;
+      let match;
+      while ((match = re.exec(json)) !== null) {
+        const params = match[1];
+        try {
+          if (atob(decodeURIComponent(params)).includes(videoId)) return params;
+        } catch (_) { /* not base64 */ }
+      }
+    } catch (_) { /* not serialisable */ }
+  }
+  return null;
+}
+
+async function signedInHeader() {
+  const cookie = document.cookie.match(/(?:^|;\s*)(?:SAPISID|__Secure-3PAPISID)=([^;]+)/);
+  if (!cookie || !window.crypto?.subtle) return null;
+  const time = Math.floor(Date.now() / 1000);
+  const input = new TextEncoder().encode(`${time} ${cookie[1]} ${location.origin}`);
+  const digest = await crypto.subtle.digest('SHA-1', input);
+  const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+  return `SAPISIDHASH ${time}_${hex}`;
+}
+
+function collectTranscriptSegments(node, out) {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) { for (const item of node) collectTranscriptSegments(item, out); return; }
+  const seg = node.transcriptSegmentRenderer;
+  if (seg) {
+    const text = seg.snippet?.runs?.map(r => r.text || '').join('') ?? seg.snippet?.simpleText ?? '';
+    out.push({ start: (parseInt(seg.startMs, 10) || 0) / 1000, text: text.replace(/\s+/g, ' ').trim() });
+    return;
+  }
+  for (const value of Object.values(node)) collectTranscriptSegments(value, out);
+}
+
+// 4. The request behind YouTube's "Show transcript" panel
+async function viaTranscriptApi(videoId) {
+  const context = ytConfig('INNERTUBE_CONTEXT');
+  if (!context) throw new Error('no page config');
+  const params = findTranscriptParams(videoId) ||
+    btoa(String.fromCharCode(10, videoId.length) + videoId);
+
+  const headers = { 'Content-Type': 'application/json' };
+  const clientName = ytConfig('INNERTUBE_CONTEXT_CLIENT_NAME');
+  const clientVersion = ytConfig('INNERTUBE_CONTEXT_CLIENT_VERSION') || context.client?.clientVersion;
+  const visitor = ytConfig('VISITOR_DATA') || context.client?.visitorData;
+  if (clientName != null) headers['X-Youtube-Client-Name'] = String(clientName);
+  if (clientVersion) headers['X-Youtube-Client-Version'] = clientVersion;
+  if (visitor) headers['X-Goog-Visitor-Id'] = visitor;
+  const auth = await signedInHeader();
+  if (auth) {
+    headers['Authorization'] = auth;
+    headers['X-Origin'] = location.origin;
+    headers['X-Goog-AuthUser'] = String(ytConfig('SESSION_INDEX') ?? 0);
+    const pageId = ytConfig('DELEGATED_SESSION_ID');
+    if (pageId) headers['X-Goog-PageId'] = pageId;
+  }
+
+  const resp = await fetch('/youtubei/v1/get_transcript?prettyPrint=false', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ context, params })
+  });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const segments = [];
+  collectTranscriptSegments(await resp.json(), segments);
+  if (!segments.length) throw new Error('no transcript in the response');
+  return segments;
+}
+
+// 5. Open YouTube's transcript panel and read it off the page
+async function viaTranscriptPanel(videoId) {
+  if (new URLSearchParams(location.search).get('v') !== videoId) {
+    throw new Error('not on this video\'s page');
+  }
+  const SEGMENTS = 'ytd-transcript-segment-renderer, transcript-segment-view-model';
+  const PANEL = 'ytd-engagement-panel-section-list-renderer[target-id*="transcript"]';
+  const read = () => {
+    const out = [];
+    document.querySelectorAll(SEGMENTS).forEach(el => {
+      const lines = (el.innerText || el.textContent || '').split('\n').map(l => l.trim()).filter(Boolean);
+      if (!lines.length) return;
+      const hasClock = /^\d+(:\d\d)+$/.test(lines[0]);
+      const text = (hasClock ? lines.slice(1) : lines).join(' ').replace(/\s+/g, ' ').trim();
+      if (text) out.push({ start: hasClock ? parseClock(lines[0]) : 0, text });
+    });
+    return out.length ? out : null;
+  };
+
+  let segments = read();
+  let opened = false;
+  if (!segments) {
+    const open = document.querySelector(
+      'ytd-video-description-transcript-section-renderer button, button[aria-label="Show transcript"]');
+    if (!open) throw new Error('no "Show transcript" button');
+    open.click();
+    opened = true;
+    segments = await waitFor(read, 5000, 200);
+  }
+  if (opened) {
+    try {
+      document.querySelector(`${PANEL} #visibility-button button, ${PANEL} button[aria-label*="Close"]`)?.click();
+    } catch (_) { /* leave the panel open */ }
+  }
+  if (!segments) throw new Error('transcript panel stayed empty');
+  return segments;
+}
+
+// ─── Main ───
 
 async function getTranscript(videoId, preferLang = 'auto', includeTimestamps = true) {
   if (!videoId) {
@@ -153,73 +463,43 @@ async function getTranscript(videoId, preferLang = 'auto', includeTimestamps = t
             tracks[0];
   }
 
-  const captionUrl = track.baseUrl;
-  if (!captionUrl) {
+  if (!track.baseUrl) {
     return { success: false, error: 'Caption track found but has no URL. Try refreshing the page.' };
   }
 
-  const methods = [
-    async () => {
-      const pot = await getPotToken(videoId);
-      let url = captionUrl;
-      if (pot) url += `&pot=${pot}&c=WEB`;
-      const resp = await fetch(url);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      return await resp.text();
-    },
-    async () => {
-      const resp = await fetch(captionUrl, { credentials: 'omit', headers: { 'Cookie': '' } });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      return await resp.text();
-    },
-    async () => {
-      const pot = await getPotToken(videoId);
-      let url = captionUrl + '&fmt=json3';
-      if (pot) url += `&pot=${pot}&c=WEB`;
-      const resp = await fetch(url);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = await resp.json();
-      const events = data.events?.filter(e => e.segs) || [];
-      return events.map(e => ({
-        start: (e.tStartMs || 0) / 1000,
-        duration: (e.dDurationMs || 0) / 1000,
-        text: e.segs.map(s => s.utf8 || '').join('')
-      }));
-    }
+  const strategies = [
+    ['player', viaPlayer],
+    ['player token', viaPlayerToken],
+    ['direct', viaDirectUrl],
+    ['transcript request', viaTranscriptApi],
+    ['transcript panel', viaTranscriptPanel]
   ];
+  const failures = [];
 
-  for (const method of methods) {
+  for (const [name, strategy] of strategies) {
     try {
-      const result = await method();
-      let segments;
-
-      if (typeof result === 'string') {
-        if (!result || result.trim().length === 0) throw new Error('Empty response');
-        segments = parseXML(result);
-      } else {
-        segments = result;
-      }
-
-      if (segments && segments.length > 0) {
-        const transcript = segments
-          .filter(s => s.text && s.text.trim())
-          .map(s => includeTimestamps ? `[${formatTime(s.start)}] ${s.text.trim()}` : s.text.trim())
-          .join('\n');
-
-        if (!transcript.trim()) throw new Error('Transcript parsed but contained no text');
-
-        return {
-          success: true,
-          transcript,
-          title,
-          segmentCount: segments.length,
-          language: track.languageCode || track.name?.simpleText || 'unknown'
-        };
-      }
-    } catch (_) {
-      // Try next method
+      const segments = (await strategy(videoId, track)).filter(s => s.text);
+      if (!segments.length) throw new Error('no text');
+      const transcript = segments
+        .map(s => includeTimestamps ? `[${formatTime(s.start)}] ${s.text}` : s.text)
+        .join('\n');
+      if (failures.length) console.debug(LOG, `Transcript via ${name}; earlier attempts:`, failures);
+      return {
+        success: true,
+        transcript,
+        title,
+        segmentCount: segments.length,
+        language: track.languageCode || track.name?.simpleText || 'unknown',
+        method: name
+      };
+    } catch (err) {
+      failures.push(`${name}: ${err?.message || err}`);
     }
   }
 
-  return { success: false, error: 'Could not fetch captions. The video may be age-restricted or region-locked. Try refreshing the page.' };
+  console.warn(LOG, 'All transcript methods failed:', failures);
+  return {
+    success: false,
+    error: `Could not fetch captions (${failures.join('; ')}). Try refreshing the page.`
+  };
 }
