@@ -261,20 +261,28 @@ function createWidget() {
   if (settings.ytcWidgetPosition === 'floating') {
     document.body.appendChild(widgetEl);
   } else {
-    const targets = ['#above-the-fold #top-row', '#above-the-fold', '#info-contents', 'ytd-watch-metadata'];
-    const tryInsert = () => {
-      for (const sel of targets) {
-        const t = document.querySelector(sel);
-        if (t) { t.insertAdjacentElement('afterend', widgetEl); return true; }
-      }
-      return false;
-    };
-    if (!tryInsert()) {
-      const obs = new MutationObserver(() => { if (tryInsert()) obs.disconnect(); });
-      obs.observe(document.body, { childList: true, subtree: true });
-      setTimeout(() => obs.disconnect(), 15000);
+    placeWidget();
+  }
+}
+
+// YouTube keeps hidden leftovers of older layouts in the page, and builds the
+// visible one late, so only a target that is actually shown will do
+const WIDGET_TARGETS = ['#above-the-fold #top-row', '#above-the-fold', 'ytd-watch-metadata', '#info-contents'];
+const isShown = (el) => !!el && el.getClientRects().length > 0;
+
+// Puts the widget below the title. Returns true once it is somewhere visible.
+// The page observer below calls this again until it succeeds.
+function placeWidget() {
+  if (!widgetEl || settings.ytcWidgetPosition === 'floating') return true;
+  if (widgetEl.isConnected && isShown(widgetEl)) return true;
+  for (const sel of WIDGET_TARGETS) {
+    for (const target of document.querySelectorAll(sel)) {
+      if (!isShown(target)) continue;
+      if (target.nextElementSibling !== widgetEl) target.insertAdjacentElement('afterend', widgetEl);
+      return true;
     }
   }
+  return false;
 }
 
 // ─── Thumbnails ───
@@ -352,6 +360,7 @@ new MutationObserver(() => {
     setTimeout(init, 800);
   }
   addThumbnailButtons();
+  if (widgetEl && window.location.pathname === '/watch') placeWidget();
 }).observe(document.body, { childList: true, subtree: true });
 
 loadSettings().then(() => {

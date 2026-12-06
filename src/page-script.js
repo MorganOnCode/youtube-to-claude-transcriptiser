@@ -275,7 +275,7 @@ async function viaPlayer(videoId, track) {
       }
     }
     throw new Error(capturedUrls.has(videoId)
-      ? 'player loaded a different caption track'
+      ? 'the player\'s caption request returned nothing for this track'
       : 'player made no caption request');
   } finally {
     // Leave the viewer's captions the way they were
@@ -362,13 +362,10 @@ function collectTranscriptSegments(node, out) {
   for (const value of Object.values(node)) collectTranscriptSegments(value, out);
 }
 
-// 4. The request behind YouTube's "Show transcript" panel
-async function viaTranscriptApi(videoId) {
+// Posts to one of YouTube's own page endpoints, the way the page does
+async function innertubePost(path, body) {
   const context = ytConfig('INNERTUBE_CONTEXT');
   if (!context) throw new Error('no page config');
-  const params = findTranscriptParams(videoId) ||
-    btoa(String.fromCharCode(10, videoId.length) + videoId);
-
   const headers = { 'Content-Type': 'application/json' };
   const clientName = ytConfig('INNERTUBE_CONTEXT_CLIENT_NAME');
   const clientVersion = ytConfig('INNERTUBE_CONTEXT_CLIENT_VERSION') || context.client?.clientVersion;
@@ -385,19 +382,90 @@ async function viaTranscriptApi(videoId) {
     if (pageId) headers['X-Goog-PageId'] = pageId;
   }
 
-  const resp = await fetch('/youtubei/v1/get_transcript?prettyPrint=false', {
+  const resp = await fetch(`/youtubei/v1/${path}?prettyPrint=false`, {
     method: 'POST',
     headers,
-    body: JSON.stringify({ context, params })
+    body: JSON.stringify({ context, ...body })
   });
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return resp.json();
+}
+
+const MODERN_PANEL = 'PAmodern_transcript_view';
+
+// The new transcript panel's request parameters: from the page data if it has
+// them for this video, otherwise built the same way (a small protobuf message
+// holding the video ID)
+function modernPanelParams(videoId) {
+  const flexy = document.querySelector('ytd-watch-flexy');
+  const sources = [flexy?.data, flexy?.polymerController?.data, window.ytInitialData];
+  for (const source of sources) {
+    if (!source) continue;
+    try {
+      const json = JSON.stringify(source);
+      const re = /"tag":"PAmodern_transcript_view"\},"globalConfiguration":\{"params":"([^"]+)"/g;
+      let match;
+      while ((match = re.exec(json)) !== null) {
+        try {
+          if (atob(decodeURIComponent(match[1])).includes(videoId)) return match[1];
+        } catch (_) { /* not base64 */ }
+      }
+    } catch (_) { /* not serialisable */ }
+  }
+  return btoa(String.fromCharCode(0xaa, 0x09, videoId.length + 4, 0x0a, videoId.length) +
+    videoId + String.fromCharCode(0x18, 0x02));
+}
+
+function collectModernSegments(node, out) {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) { for (const item of node) collectModernSegments(item, out); return; }
+  const seg = node.transcriptSegmentViewModel;
+  if (seg) {
+    const text = seg.simpleText ?? seg.text?.content ?? seg.snippet?.runs?.map(r => r.text || '').join('') ?? '';
+    out.push({ start: parseClock(seg.timestamp), text: String(text).replace(/\s+/g, ' ').trim() });
+    return;
+  }
+  for (const value of Object.values(node)) collectModernSegments(value, out);
+}
+
+// 4. The request behind YouTube's current "Show transcript" panel (since late 2026)
+async function viaPanelApi(videoId) {
+  const seen = new Set();
   const segments = [];
-  collectTranscriptSegments(await resp.json(), segments);
+  let body = { panelId: MODERN_PANEL, params: modernPanelParams(videoId) };
+  // Long transcripts may arrive in pages, each naming the next
+  for (let page = 0; body && page < 50; page++) {
+    const data = await innertubePost('get_panel', body);
+    const before = segments.length;
+    collectModernSegments(data, segments);
+    collectTranscriptSegments(data, segments);
+    let next = null;
+    JSON.stringify(data?.content ?? data, (key, value) => {
+      if (key === 'continuationItemRenderer' && !next) {
+        const token = value?.continuationEndpoint?.continuationCommand?.token;
+        if (token && !seen.has(token)) next = token;
+      }
+      return value;
+    });
+    if (!next || segments.length === before) break;
+    seen.add(next);
+    body = { continuation: next };
+  }
   if (!segments.length) throw new Error('no transcript in the response');
   return segments;
 }
 
-// 5. Open YouTube's transcript panel and read it off the page
+// 5. The request behind YouTube's older transcript panel
+async function viaTranscriptApi(videoId) {
+  const params = findTranscriptParams(videoId) ||
+    btoa(String.fromCharCode(10, videoId.length) + videoId);
+  const segments = [];
+  collectTranscriptSegments(await innertubePost('get_transcript', { params }), segments);
+  if (!segments.length) throw new Error('no transcript in the response');
+  return segments;
+}
+
+// 6. Open YouTube's transcript panel and read it off the page
 async function viaTranscriptPanel(videoId) {
   if (new URLSearchParams(location.search).get('v') !== videoId) {
     throw new Error('not on this video\'s page');
@@ -407,6 +475,13 @@ async function viaTranscriptPanel(videoId) {
   const read = () => {
     const out = [];
     document.querySelectorAll(SEGMENTS).forEach(el => {
+      const clock = el.querySelector('.ytwTranscriptSegmentViewModelTimestamp');
+      if (clock) {
+        const text = [...el.querySelectorAll('[role="text"]')].map(n => n.textContent).join(' ')
+          .replace(/\s+/g, ' ').trim();
+        if (text) out.push({ start: parseClock(clock.textContent), text });
+        return;
+      }
       const lines = (el.innerText || el.textContent || '').split('\n').map(l => l.trim()).filter(Boolean);
       if (!lines.length) return;
       const hasClock = /^\d+(:\d\d)+$/.test(lines[0]);
@@ -419,8 +494,13 @@ async function viaTranscriptPanel(videoId) {
   let segments = read();
   let opened = false;
   if (!segments) {
-    const open = document.querySelector(
-      'ytd-video-description-transcript-section-renderer button, button[aria-label="Show transcript"]');
+    const BUTTON = 'ytd-video-description-transcript-section-renderer button, button[aria-label="Show transcript"]';
+    let open = document.querySelector(BUTTON);
+    if (!open) {
+      // The button is only built once the description is expanded
+      document.querySelector('#description-inline-expander #expand, tp-yt-paper-button#expand')?.click();
+      open = await waitFor(() => document.querySelector(BUTTON), 2000, 150);
+    }
     if (!open) throw new Error('no "Show transcript" button');
     open.click();
     opened = true;
@@ -442,15 +522,13 @@ async function getTranscript(videoId, preferLang = 'auto', includeTimestamps = t
     return { success: false, error: 'No video ID found. Please navigate to a YouTube video.' };
   }
 
-  const video = getVideoData(videoId);
-  if (!video) {
-    return { success: false, error: 'No caption data for this video on the page. Open the video (or refresh it) and try again.' };
-  }
+  const format = (segments) => segments
+    .map(s => includeTimestamps ? `[${formatTime(s.start)}] ${s.text}` : s.text)
+    .join('\n');
 
-  const { tracks, title } = video;
-  if (tracks.length === 0) {
-    return { success: false, error: 'No captions available for this video. It may not have subtitles, or it may be age-restricted.' };
-  }
+  const video = getVideoData(videoId);
+  const tracks = video?.tracks || [];
+  const title = video?.title || '';
 
   let track;
   if (preferLang && preferLang !== 'auto') {
@@ -463,14 +541,40 @@ async function getTranscript(videoId, preferLang = 'auto', includeTimestamps = t
             tracks[0];
   }
 
-  if (!track.baseUrl) {
+  if (!track?.baseUrl) {
+    // The page has no caption list for this video (not loaded yet, or another
+    // video's page). The panel request needs only the video ID.
+    try {
+      const segments = (await viaPanelApi(videoId)).filter(s => s.text);
+      if (segments.length) {
+        return { success: true, transcript: format(segments), title,
+                 segmentCount: segments.length, language: 'unknown', method: 'panel request' };
+      }
+    } catch (err) {
+      console.debug(LOG, 'Panel request failed with no caption list on the page:', err?.message || err);
+    }
+    if (!video) {
+      return { success: false, error: 'No caption data for this video on the page. Open the video (or refresh it) and try again.' };
+    }
+    if (!tracks.length) {
+      return { success: false, error: 'No captions available for this video. It may not have subtitles, or it may be age-restricted.' };
+    }
     return { success: false, error: 'Caption track found but has no URL. Try refreshing the page.' };
   }
 
-  const strategies = [
+  const captionUrl = [
     ['player', viaPlayer],
     ['player token', viaPlayerToken],
-    ['direct', viaDirectUrl],
+    ['direct', viaDirectUrl]
+  ];
+  const panel = [['panel request', viaPanelApi]];
+  // The panel request is one quick call that leaves the player alone, but it
+  // returns YouTube's choice of language. When a language is set and the video
+  // has it, the caption-URL methods go first because they fetch that exact track.
+  const wantsLang = preferLang && preferLang !== 'auto' &&
+    (track.languageCode || '').startsWith(preferLang);
+  const strategies = [
+    ...(wantsLang ? [...captionUrl, ...panel] : [...panel, ...captionUrl]),
     ['transcript request', viaTranscriptApi],
     ['transcript panel', viaTranscriptPanel]
   ];
@@ -480,9 +584,7 @@ async function getTranscript(videoId, preferLang = 'auto', includeTimestamps = t
     try {
       const segments = (await strategy(videoId, track)).filter(s => s.text);
       if (!segments.length) throw new Error('no text');
-      const transcript = segments
-        .map(s => includeTimestamps ? `[${formatTime(s.start)}] ${s.text}` : s.text)
-        .join('\n');
+      const transcript = format(segments);
       if (failures.length) console.debug(LOG, `Transcript via ${name}; earlier attempts:`, failures);
       return {
         success: true,
